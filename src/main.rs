@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::io::Read;
 
 #[derive(Debug, Serialize)]
@@ -18,14 +18,25 @@ struct Input {
 
 #[derive(Debug, Serialize)]
 struct Output {
-    amount: f64,
+    #[serde(serialize_with = "as_btc")]
+    amount: Amount,
     script_pubkey: String,
 }
 
+trait BitcoinValue {
+    fn to_btc(&self) -> f64;
+}
+
+fn as_btc<S: Serializer, T: BitcoinValue>(t: &T, s: S) -> Result<S::Ok, S::Error> {
+    let btc = t.to_btc();
+    s.serialize_f64(btc)
+}
+
+#[derive(Debug)]
 struct Amount(u64);
 
-impl Amount {
-    pub fn to_btc(&self) -> f64 {
+impl BitcoinValue for Amount {
+    fn to_btc(&self) -> f64 {
         self.0 as f64 / 100_000_000.0
     }
 }
@@ -108,7 +119,7 @@ fn main() {
     let mut outputs = vec![];
 
     for _ in 0..number_of_outputs {
-        let amount = read_amount(&mut transaction_bytes).to_btc();
+        let amount = read_amount(&mut transaction_bytes);
         let script_pubkey = read_script(&mut transaction_bytes);
 
         outputs.push(Output {
