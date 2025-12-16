@@ -5,6 +5,7 @@ use std::io::Read;
 struct Transaction {
     version: u32,
     inputs: Vec<Input>,
+    outputs: Vec<Output>,
 }
 
 #[derive(Debug, Serialize)]
@@ -15,10 +16,30 @@ struct Input {
     sequence: u32,
 }
 
+#[derive(Debug, Serialize)]
+struct Output {
+    amount: f64,
+    script_pubkey: String,
+}
+
+struct Amount(u64);
+
+impl Amount {
+    pub fn to_btc(&self) -> f64 {
+        self.0 as f64 / 100_000_000.0
+    }
+}
+
 fn read_u32(transaction_bytes: &mut &[u8]) -> u32 {
     let mut version_bytes = [0u8; 4];
     transaction_bytes.read(&mut version_bytes).unwrap();
     u32::from_le_bytes(version_bytes)
+}
+
+fn read_amount(transaction_bytes: &mut &[u8]) -> Amount {
+    let mut version_bytes = [0u8; 8];
+    transaction_bytes.read(&mut version_bytes).unwrap();
+    Amount(u64::from_le_bytes(version_bytes))
 }
 
 fn read_compact_size(transaction_bytes: &mut &[u8]) -> u64 {
@@ -65,6 +86,7 @@ fn main() {
     let mut transaction_bytes = transaction_bytes.as_slice();
 
     let version = read_u32(&mut transaction_bytes);
+
     let number_of_inputs = read_compact_size(&mut transaction_bytes);
     let mut inputs = vec![];
 
@@ -82,7 +104,24 @@ fn main() {
         });
     }
 
-    let transaction = Transaction { version, inputs };
+    let number_of_outputs = read_compact_size(&mut transaction_bytes);
+    let mut outputs = vec![];
+
+    for _ in 0..number_of_outputs {
+        let amount = read_amount(&mut transaction_bytes).to_btc();
+        let script_pubkey = read_script(&mut transaction_bytes);
+
+        outputs.push(Output {
+            amount,
+            script_pubkey,
+        });
+    }
+
+    let transaction = Transaction {
+        version,
+        inputs,
+        outputs,
+    };
 
     println!(
         "Transaction: {}",
