@@ -3,18 +3,27 @@ use std::{
     io::{BufRead, Write},
 };
 
-use serde::{Serialize, Serializer, ser::SerializeStruct};
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeSeq, SerializeStruct},
+};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),
+    UnsupportedSegwitFlag(u8),
+    ParseFailed(String),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Error::Io(ref e) => write!(f, "IO Error: {}", e),
+            Error::UnsupportedSegwitFlag(segwit_flag) => {
+                write!(f, "Unsupported Segwit version: {}", segwit_flag)
+            }
+            Error::ParseFailed(ref msg) => write!(f, "Parse Failed: {}", msg),
         }
     }
 }
@@ -55,11 +64,11 @@ impl Serialize for Transaction {
         S: Serializer,
     {
         let mut tx = serializer.serialize_struct("Transaction", 5)?;
-        tx.serialize_field("transaction id", &self.compute_txid())?;
+        tx.serialize_field("transaction_id", &self.compute_txid())?;
         tx.serialize_field("version", &self.version)?;
         tx.serialize_field("inputs", &self.inputs)?;
         tx.serialize_field("outputs", &self.outputs)?;
-        tx.serialize_field("locktime", &self.lock_time)?;
+        tx.serialize_field("lock_time", &self.lock_time)?;
         tx.end()
     }
 }
@@ -96,12 +105,74 @@ impl Serialize for Txid {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct TxIn {
     pub txid: Txid,
     pub output_index: u32,
     pub script_sig: String,
     pub sequence: u32,
+    pub witness: Witness,
+}
+
+impl Serialize for TxIn {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut txin = serializer.serialize_struct("TxIn", 5)?;
+        txin.serialize_field("txid", &self.txid)?;
+        txin.serialize_field("vout", &self.output_index)?;
+        txin.serialize_field("script_sig", &self.script_sig)?;
+        if !self.witness.is_empty() {
+            txin.serialize_field("txinwitness", &self.witness)?;
+        }
+        txin.serialize_field("sequence", &self.sequence)?;
+        txin.end()
+    }
+}
+
+#[derive(Debug)]
+pub struct Witness {
+    pub content: Vec<Vec<u8>>,
+}
+
+impl Witness {
+    pub fn new() -> Self {
+        Witness { content: vec![] }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty()
+    }
+}
+
+impl Decodeable for Witness {
+    fn consensus_decode<R: BufRead + ?Sized>(r: &mut R) -> Result<Self, Error> {
+        let count = CompactSize::consensus_decode(r)?.0;
+        let mut content = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let len = CompactSize::consensus_decode(r)?.0;
+            let mut buffer = vec![0; len as usize];
+            r.read_exact(&mut buffer).map_err(Error::Io)?;
+            content.push(buffer);
+        }
+        Ok(Witness { content })
+    }
+}
+
+impl Serialize for Witness {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.content.len()))?;
+
+        for item in &self.content {
+            seq.serialize_element(&hex::encode(item))?;
+        }
+
+        seq.end()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -355,6 +426,7 @@ impl Decodeable for TxIn {
             output_index: u32::consensus_decode(r)?,
             script_sig: String::consensus_decode(r)?,
             sequence: u32::consensus_decode(r)?,
+            witness: Witness::new(),
         })
     }
 }
@@ -389,11 +461,40 @@ impl Decodeable for TxOut {
 
 impl Decodeable for Transaction {
     fn consensus_decode<R: BufRead + ?Sized>(r: &mut R) -> Result<Self, Error> {
-        Ok(Transaction {
-            version: u32::consensus_decode(r)?,
-            inputs: Vec::<TxIn>::consensus_decode(r)?,
-            outputs: Vec::<TxOut>::consensus_decode(r)?,
-            lock_time: u32::consensus_decode(r)?,
-        })
+        let version = u32::consensus_decode(r)?;
+        let inputs = Vec::<TxIn>::consensus_decode(r)?;
+
+        if inputs.is_empty() {
+            let segwit_flag = u8::consensus_decode(r)?;
+            match segwit_flag {
+                1 => {
+                    let mut inputs = Vec::<TxIn>::consensus_decode(r)?;
+                    let outputs = Vec::<TxOut>::consensus_decode(r)?;
+                    for txin in inputs.iter_mut() {
+                        txin.witness = Witness::consensus_decode(r)?;
+                    }
+                    if !inputs.iter().all(|txin| !txin.witness.is_empty()) {
+                        Err(Error::ParseFailed(
+                            "Segwit transaction has input without witness".to_string(),
+                        ))
+                    } else {
+                        Ok(Transaction {
+                            version,
+                            inputs,
+                            outputs,
+                            lock_time: u32::consensus_decode(r)?,
+                        })
+                    }
+                }
+                x => Err(Error::UnsupportedSegwitFlag(x)),
+            }
+        } else {
+            Ok(Transaction {
+                version,
+                inputs,
+                outputs: Vec::<TxOut>::consensus_decode(r)?,
+                lock_time: u32::consensus_decode(r)?,
+            })
+        }
     }
 }
